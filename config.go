@@ -40,6 +40,12 @@ type WebhookConfig struct {
 type Config struct {
 	SeratoUserID string          `json:"seratoUserId,omitempty"`
 	Webhooks     []WebhookConfig `json:"webhooks,omitempty"`
+
+	// RekordboxDbKey is the SQLCipher key for the encrypted master.db. It is a
+	// 64-character hex string that Pioneer rotates between rekordbox versions,
+	// which is why it cannot be hardcoded. See resolveRekordboxKey for the
+	// full resolution order.
+	RekordboxDbKey string `json:"rekordboxDbKey,omitempty"`
 }
 
 // configPath resolves the location of config.json.
@@ -167,4 +173,47 @@ func (w WebhookConfig) validate() error {
 	}
 
 	return nil
+}
+
+// resolveRekordboxKey returns the SQLCipher key to use, in priority order:
+//
+//  1. config.json  ("rekordboxDbKey")
+//  2. the RB_KEY environment variable
+//  3. embeddedRBKey, injected at build time via -ldflags (upstream releases)
+//
+// The key is intentionally NOT bundled with unbox: it must be supplied by the
+// user. If none of these sources provides one, the empty string is returned and
+// rekordbox mode reports that a key is required.
+func resolveRekordboxKey(cfg Config) (key, source string) {
+	if k := strings.TrimSpace(cfg.RekordboxDbKey); k != "" {
+		return k, "config.json"
+	}
+	if k := strings.TrimSpace(os.Getenv("RB_KEY")); k != "" {
+		return k, "RB_KEY env"
+	}
+	if k := strings.TrimSpace(embeddedRBKey); k != "" {
+		return k, "build-time embed"
+	}
+	return "", ""
+}
+
+// rekordboxDSN builds the connection string for the mutecomm/go-sqlcipher
+// driver.
+//
+// The key is applied as a SQLCipher *passphrase* (PRAGMA key = '<key>'), which
+// runs it through the KDF. This matches how rekordbox itself encrypts the
+// database and how pyrekordbox reads it — the 64-hex-character value is the
+// passphrase text, NOT a raw key. (Passing it as a raw key via x'...' skips the
+// KDF and fails with "file is not a database".) A caller who genuinely has a
+// raw key can pass it pre-wrapped as x'....'.
+//
+// The database is opened read-only (mode=ro) so unbox never contends with
+// rekordbox for a write lock on the file it is actively using.
+func rekordboxDSN(dbPath, key string) string {
+	params := url.Values{}
+	params.Set("_pragma_key", key)
+	params.Set("_pragma_cipher_compatibility", "4")
+	params.Set("mode", "ro")
+
+	return fmt.Sprintf("%s?%s", dbPath, params.Encode())
 }

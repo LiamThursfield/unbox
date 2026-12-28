@@ -86,6 +86,7 @@ When a new track is detected or track information is updated, the poller will se
 
 ```json
 {
+  "id": "Track ID in rekordbox (optional)",
   "artist": "Artist Name",
   "track": "Track Title",
   "label": "Label Name (optional)",
@@ -99,6 +100,30 @@ When a new track is detected or track information is updated, the poller will se
   "date": "Release Date String (optional)"
 }
 ```
+## **Rekordbox database key**
+
+Rekordbox stores its track history in an encrypted SQLite (SQLCipher) database, so unbox needs the decryption key to read it. **The key is not bundled with unbox — you supply your own.** It is applied as a SQLCipher passphrase, the same way [`pyrekordbox`](https://github.com/dylanljones/pyrekordbox) reads the database.
+
+Provide the key by whichever of these you prefer (checked in this order):
+
+1. `rekordboxDbKey` in `~/.unbox/config.json`
+2. the `RB_KEY` environment variable
+3. a key embedded at build time via `-ldflags "-X main.embeddedRBKey=<key>"`
+
+For example, in `~/.unbox/config.json`:
+
+```json
+{ "rekordboxDbKey": "<your key>" }
+```
+
+or via the environment:
+
+```bash
+export RB_KEY="<your key>"
+```
+
+If no key is supplied, rekordbox mode reports that one is required rather than failing silently. The database is opened read-only, so unbox never interferes with rekordbox, and a wrong key fails with a clear "could not decrypt database" message. After setting the key, press `r` in the TUI to reload, or restart.
+
 ## **Developer API: Outbound Webhooks**
 
 As well as serving WebSocket clients, Unbox can POST each new track straight to one or more HTTP endpoints. This removes the need to run a second long-lived process just to sit on the WebSocket and forward events.
@@ -112,6 +137,7 @@ Create `~/.unbox/config.json` (override the location with the `UNBOX_CONFIG` env
 ```json
 {
   "seratoUserId": "",
+  "rekordboxDbKey": "",
   "webhooks": [
     {
       "name": "my-bot",
@@ -148,7 +174,7 @@ With no `bodyTemplate`, the body is the same JSON object the WebSocket API sends
 
 ### Body templates
 
-Templates receive the track, so `{{.Artist}}`, `{{.Track}}`, `{{.Label}}`, `{{.BPM}}`, `{{.Key}}`, `{{.Genre}}`, `{{.Album}}` and `{{.Remix}}` are all available. Three helpers are provided:
+Templates receive the track, so `{{.Artist}}`, `{{.Track}}`, `{{.Label}}`, `{{.BPM}}`, `{{.Key}}`, `{{.Genre}}`, `{{.Album}}`, `{{.Remix}}` and `{{.ID}}` (the track's ID in rekordbox) are all available. Three helpers are provided:
 
 - `{{esc .Artist}}` — escaped for use **inside** a JSON string (what you usually want)
 - `{{json .Artist}}` — a complete JSON value, quotes included

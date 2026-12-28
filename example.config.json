@@ -1,0 +1,19 @@
+{
+  "seratoUserId": "",
+  "rekordboxDbKey": "PUT-YOUR-REKORDBOX-KEY-HERE",
+  "webhooks": [
+    {
+      "name": "my-bot",
+      "url": "https://example.com/nowplaying",
+      "headers": { "Authorization": "Bearer YOUR_TOKEN" }
+    },
+    {
+      "name": "discord",
+      "url": "https://discord.com/api/webhooks/...",
+      "bodyTemplate": "{\"content\":\"🎧 {{esc .Artist}} — {{esc .Track}}\"}",
+      "includeArtwork": false,
+      "timeoutSeconds": 10,
+      "maxAttempts": 3
+    }
+  ]
+}

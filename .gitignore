@@ -109,7 +109,9 @@ Unbox.app
 Unbox.zip
 unbox.exe
 unbox.exe.zip
-go.mod
-go.sum
 unbox
 D2.zip
+# unbox runtime config (may contain the rekordbox key and webhook tokens).
+# The committed template is example.config.json; real configs stay local.
+config.json
+.unbox/

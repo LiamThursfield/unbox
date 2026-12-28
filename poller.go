@@ -27,7 +27,7 @@ import (
 	"github.com/chromedp/chromedp"
 	"github.com/gorilla/websocket"
 	"github.com/icedream/go-stagelinq"
-	_ "github.com/mattn/go-sqlite3"
+	_ "github.com/mutecomm/go-sqlcipher/v4"
 )
 
 var (
@@ -57,6 +57,9 @@ var (
 )
 
 type TrackDetails struct {
+	// ID is the track's ID in the DJ software's own library, when it has one
+	// (rekordbox only for now).
+	ID               string    `json:"id,omitempty"`
 	Artist           string    `json:"artist"`
 	Track            string    `json:"track"`
 	Label            string    `json:"label,omitempty"`
@@ -161,6 +164,7 @@ type Poller struct {
 	trackChan        chan TrackDetails
 	logger           *log.Logger
 	webhooks         *WebhookDispatcher
+	rekordboxKey     string
 }
 
 func initialModel(logger *log.Logger) Model {
@@ -679,6 +683,13 @@ func (m *Model) startPolling() tea.Msg {
 		},
 	}
 
+	if key, source := resolveRekordboxKey(m.config); key != "" {
+		m.poller.rekordboxKey = key
+		if m.mode == ModeRekordbox {
+			m.logger.Printf("Rekordbox: using database key from %s.\n", source)
+		}
+	}
+
 	m.poller.webhooks = NewWebhookDispatcher(m.config.Webhooks, m.logger)
 	if n := m.poller.webhooks.Count(); n > 0 {
 		m.logger.Printf("Webhooks: %d endpoint(s) active.\n", n)
@@ -1010,6 +1021,28 @@ func getMixxxDBPath(homeDir string) (string, error) {
 	}
 }
 
+// rekordboxHistoryQuery reads the track most recently added to the history.
+// rekordbox stores BPM as hundredths (12800 is 128.00). A track it hasn't
+// analysed yet has no BPM or key, which come back as 0 and an empty string.
+const rekordboxHistoryQuery = `
+        SELECT 
+            h.created_at, 
+            c.ID as TrackID,
+            IFNULL(c.Title, '') as Track, 
+            IFNULL(c.Subtitle, '') as Mix, 
+            IFNULL(l.Name, '') as Label, 
+            IFNULL(a.Name, '') as Artist,
+            IFNULL(c.ImagePath, '') as ArtworkPath,
+            IFNULL(c.BPM, 0) / 100.0 as BPM,
+            IFNULL(k.ScaleName, '') as MusicalKey
+        FROM djmdSongHistory as h
+        JOIN djmdContent as c ON h.ContentID = c.ID
+        LEFT JOIN djmdArtist as a ON c.ArtistID = a.ID
+        LEFT JOIN djmdLabel as l ON l.ID = c.LabelID
+        LEFT JOIN djmdKey as k ON k.ID = c.KeyID
+        ORDER BY h.created_at DESC
+        LIMIT 1;`
+
 func (p *Poller) pollRekordbox() error {
 	p.logger.Println("Rekordbox: Starting poll...")
 
@@ -1071,13 +1104,12 @@ func (p *Poller) pollRekordbox() error {
 	}
 	p.logger.Printf("Rekordbox: Database path from options.json: %s\n", dbPath)
 
-	currentRBKey := embeddedRBKey
-	if currentRBKey == "" {
-		p.logger.Println("Rekordbox: embeddedRBKey is empty. Falling back to hardcoded key for safety (if applicable) or failing.")
-		return fmt.Errorf("Rekordbox: embeddedRBKey is not set. Build with RB_KEY environment variable or argument")
+	if p.rekordboxKey == "" {
+		p.logger.Println("Rekordbox: no database key configured. Set \"rekordboxDbKey\" in config.json (or the RB_KEY env var).")
+		return fmt.Errorf("Rekordbox: no database key configured; set \"rekordboxDbKey\" in %s or the RB_KEY environment variable", configFileName)
 	}
 
-	dsn := fmt.Sprintf("%s?_cipher=sqlcipher&_legacy=4&_key=%s", dbPath, currentRBKey)
+	dsn := rekordboxDSN(dbPath, p.rekordboxKey)
 
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -1086,24 +1118,18 @@ func (p *Poller) pollRekordbox() error {
 	}
 	defer db.Close()
 
-	query := `
-        SELECT 
-            h.created_at, 
-            IFNULL(c.Title, '') as Track, 
-            IFNULL(c.Subtitle, '') as Mix, 
-            IFNULL(l.Name, '') as Label, 
-            IFNULL(a.Name, '') as Artist,
-            IFNULL(c.ImagePath, '') as ArtworkPath
-        FROM djmdSongHistory as h
-        JOIN djmdContent as c ON h.ContentID = c.ID
-        LEFT JOIN djmdArtist as a ON c.ArtistID = a.ID
-        LEFT JOIN djmdLabel as l ON l.ID = c.LabelID
-        ORDER BY h.created_at DESC
-        LIMIT 1;`
+	// sql.Open is lazy; force a connection now so a wrong key surfaces here as
+	// a clear error rather than deep inside the history query.
+	if err := db.Ping(); err != nil {
+		p.logger.Printf("Rekordbox: could not open encrypted database (wrong key?): %v\n", err)
+		return fmt.Errorf("Rekordbox: could not decrypt database (is the key correct?): %w", err)
+	}
+
 	p.logger.Println("Rekordbox: Executing main track history query...")
-	row := db.QueryRow(query)
-	var createdAt, trackName, mix, label, artist, artworkRelPath sql.NullString
-	if err := row.Scan(&createdAt, &trackName, &mix, &label, &artist, &artworkRelPath); err != nil {
+	row := db.QueryRow(rekordboxHistoryQuery)
+	var createdAt, trackID, trackName, mix, label, artist, artworkRelPath, key sql.NullString
+	var bpm float64
+	if err := row.Scan(&createdAt, &trackID, &trackName, &mix, &label, &artist, &artworkRelPath, &bpm, &key); err != nil {
 		if err == sql.ErrNoRows {
 			p.logger.Println("Rekordbox: No track history found in djmdSongHistory.")
 			return nil
@@ -1137,11 +1163,14 @@ func (p *Poller) pollRekordbox() error {
 	}
 
 	trackDetails := TrackDetails{
+		ID:      trackID.String,
 		Artist:  strings.ToUpper(artist.String),
 		Track:   fullTrackName,
 		Label:   strings.ToUpper(label.String),
 		Remix:   strings.ToUpper(mix.String),
 		Artwork: artworkDataURL,
+		BPM:     bpm,
+		Key:     key.String,
 		Time:    time.Now(),
 	}
 
