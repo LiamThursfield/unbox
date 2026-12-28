@@ -135,6 +135,10 @@ type Model struct {
 	logger  *log.Logger
 	spinner bbs.Model
 
+	config     Config
+	configPath string
+	configErr  error
+
 	showLogs    bool
 	logViewport viewport.Model
 	logBuffer   []string
@@ -156,6 +160,7 @@ type Poller struct {
 	traktorDecksMu   sync.Mutex
 	trackChan        chan TrackDetails
 	logger           *log.Logger
+	webhooks         *WebhookDispatcher
 }
 
 func initialModel(logger *log.Logger) Model {
@@ -212,6 +217,8 @@ func initialModel(logger *log.Logger) Model {
 		BorderStyle(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("62"))
 
+	cfg, cfgPath, cfgErr := LoadConfig()
+
 	return Model{
 		modes:             modes,
 		mode:              modes[0],
@@ -222,7 +229,10 @@ func initialModel(logger *log.Logger) Model {
 		stagelinqDevices:  make(map[string]*stagelinq.Device),
 		seratoInput:       ti,
 		inputtingSeratoID: false,
-		seratoUserID:      "",
+		seratoUserID:      cfg.SeratoUserID,
+		config:            cfg,
+		configPath:        cfgPath,
+		configErr:         cfgErr,
 		logger:            logger,
 		spinner:           s,
 		showLogs:          false,
@@ -265,7 +275,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.seratoUserID = m.seratoInput.Value()
 				m.inputtingSeratoID = false
 				m.seratoInput.Blur()
-				m.status = statusStyle.Render(fmt.Sprintf("Serato User ID set to: %s", m.seratoUserID))
+				m.config.SeratoUserID = m.seratoUserID
+				if err := m.config.Save(); err != nil {
+					m.logger.Printf("Config: could not save Serato User ID: %v\n", err)
+					m.status = errorStyle.Render(fmt.Sprintf("Serato User ID set, but not saved: %v", err))
+				} else {
+					m.status = statusStyle.Render(fmt.Sprintf("Serato User ID set to: %s (saved)", m.seratoUserID))
+				}
 				return m, nil
 			case tea.KeyEsc:
 				m.inputtingSeratoID = false
@@ -340,6 +356,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.isRunning = false
 				m.status = "Monitoring stopped"
 			}
+		case "r":
+			m.reloadConfig()
 		case "h", "?":
 			m.showHelp = !m.showHelp
 		case "c":
@@ -525,6 +543,22 @@ func (m *Model) View() string {
 			s.WriteString(overlayStyle.Render(fmt.Sprintf("%s %s", label, value)) + "\n")
 		}
 		s.WriteString("\n")
+
+		s.WriteString("Webhooks:\n")
+		webhookStyle := lipgloss.NewStyle().PaddingLeft(2)
+		if lines := m.poller.webhookStatus(); len(lines) > 0 {
+			for _, line := range lines {
+				s.WriteString(webhookStyle.Render(helpStyle.Render(line)) + "\n")
+			}
+		} else {
+			s.WriteString(webhookStyle.Render(helpStyle.Render(
+				fmt.Sprintf("none configured — add them to %s, then press 'r'", m.configPath))) + "\n")
+		}
+		s.WriteString("\n")
+	}
+
+	if m.configErr != nil {
+		s.WriteString(errorStyle.Render(fmt.Sprintf("Config error: %v", m.configErr)) + "\n\n")
 	}
 
 	if m.showHelp {
@@ -533,6 +567,7 @@ func (m *Model) View() string {
 			"  ↑/↓ or j/k - Navigate modes",
 			"  Enter/Space - Start/Stop monitoring",
 			"  s - Set Serato User ID (if Serato mode selected)",
+			"  r - Reload config.json (webhooks)",
 			"  c - Clear recent tracks",
 			"  l - View logs",
 			"  h/? - Toggle help",
@@ -573,6 +608,57 @@ func min(a, b int) int {
 	return b
 }
 
+// reloadConfig re-reads config.json and, when monitoring is already running,
+// swaps in a fresh set of webhook endpoints. This avoids needing to restart
+// unbox (and reconnect every overlay) just to add an endpoint.
+func (m *Model) reloadConfig() {
+	cfg, cfgPath, err := LoadConfig()
+	m.configPath = cfgPath
+
+	if err != nil {
+		m.configErr = err
+		m.logger.Printf("Config: reload failed: %v\n", err)
+		m.status = errorStyle.Render(fmt.Sprintf("Config reload failed: %v", err))
+		return
+	}
+
+	m.configErr = nil
+	m.config = cfg
+
+	if cfg.SeratoUserID != "" {
+		m.seratoUserID = cfg.SeratoUserID
+	}
+
+	// Endpoints that are live right now are the meaningful count; before
+	// monitoring starts, report what the file asks for.
+	count := len(cfg.Webhooks)
+	if m.isRunning && m.poller != nil {
+		m.poller.webhooks.Stop()
+		m.poller.webhooks = NewWebhookDispatcher(cfg.Webhooks, m.logger)
+		count = m.poller.webhookCount()
+	}
+
+	m.status = statusStyle.Render(fmt.Sprintf("Config reloaded: %d webhook(s) active", count))
+	m.logger.Printf("Config: reloaded from %s\n", cfgPath)
+}
+
+// webhookCount and webhookStatus are nil-safe. isRunning is set before the
+// startPolling command has actually built the Poller, so the TUI can render a
+// frame while m.poller is still nil.
+func (p *Poller) webhookCount() int {
+	if p == nil {
+		return 0
+	}
+	return p.webhooks.Count()
+}
+
+func (p *Poller) webhookStatus() []string {
+	if p == nil {
+		return nil
+	}
+	return p.webhooks.Status()
+}
+
 func (m *Model) startPolling() tea.Msg {
 	m.poller = &Poller{
 		mode:           m.mode,
@@ -591,6 +677,13 @@ func (m *Model) startPolling() tea.Msg {
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 			},
 		},
+	}
+
+	m.poller.webhooks = NewWebhookDispatcher(m.config.Webhooks, m.logger)
+	if n := m.poller.webhooks.Count(); n > 0 {
+		m.logger.Printf("Webhooks: %d endpoint(s) active.\n", n)
+	} else {
+		m.logger.Printf("Webhooks: none configured (%s).\n", m.configPath)
 	}
 
 	go m.startWebSocketServer()
@@ -634,6 +727,11 @@ func (m *Model) cleanup() {
 	if m.stagelinqListener != nil {
 		m.stagelinqListener.Close()
 		m.stagelinqListener = nil
+	}
+
+	if m.poller != nil && m.poller.webhooks != nil {
+		m.poller.webhooks.Stop()
+		m.poller.webhooks = nil
 	}
 }
 
@@ -754,40 +852,62 @@ func (p *Poller) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	p.wsClientsMu.Unlock()
 }
 
+// BroadcastMessage publishes a newly detected track to every consumer: the
+// connected WebSocket clients and the configured outbound webhooks.
+//
+// Marshalling happens up front and unconditionally. Webhook delivery must not
+// depend on an overlay being connected — running headless with no WebSocket
+// client at all is the whole point of the webhook config.
 func (p *Poller) BroadcastMessage(message interface{}) {
-	p.logger.Printf("BroadcastMessage: Entered. Attempting to broadcast message: %+v\n", message)
-
-	p.wsClientsMu.Lock()
-	defer p.wsClientsMu.Unlock()
-
-	clientCount := len(p.wsClients)
-	p.logger.Printf("BroadcastMessage: Broadcasting to %d clients.\n", clientCount)
-
-	if clientCount == 0 {
-		p.logger.Println("BroadcastMessage: No clients connected, skipping broadcast.")
-		return
-	}
+	p.logger.Printf("BroadcastMessage: Entered for %s\n", describeMessage(message))
 
 	jsonData, err := json.Marshal(message)
 	if err != nil {
 		p.logger.Printf("BroadcastMessage: Error marshalling JSON: %v. Message: %+v\n", err, message)
 		return
 	}
-	p.logger.Printf("BroadcastMessage: Marshalled JSON data: %s\n", string(jsonData))
+
+	p.broadcastToWebSockets(jsonData)
+
+	if track, ok := message.(TrackDetails); ok {
+		p.webhooks.Dispatch(track)
+	}
+
+	p.logger.Println("BroadcastMessage: Finished.")
+}
+
+func (p *Poller) broadcastToWebSockets(jsonData []byte) {
+	p.wsClientsMu.Lock()
+	defer p.wsClientsMu.Unlock()
+
+	clientCount := len(p.wsClients)
+	// Logging the payload itself is avoided here: with artwork enabled it is a
+	// multi-hundred-kilobyte base64 data URL, which floods the log viewer.
+	p.logger.Printf("BroadcastMessage: Broadcasting %d bytes to %d clients.\n", len(jsonData), clientCount)
+
+	if clientCount == 0 {
+		p.logger.Println("BroadcastMessage: No WebSocket clients connected.")
+		return
+	}
 
 	for client, active := range p.wsClients {
 		if !active {
 			p.logger.Printf("BroadcastMessage: Client %p is inactive, skipping.\n", client)
 			continue
 		}
-		p.logger.Printf("BroadcastMessage: Attempting to send to client %p\n", client)
 		if err := client.WriteMessage(websocket.TextMessage, jsonData); err != nil {
 			p.logger.Printf("BroadcastMessage: Error writing message to client %p: %v\n", client, err)
 		} else {
 			p.logger.Printf("BroadcastMessage: Successfully sent message to client %p\n", client)
 		}
 	}
-	p.logger.Println("BroadcastMessage: Finished.")
+}
+
+func describeMessage(message interface{}) string {
+	if track, ok := message.(TrackDetails); ok {
+		return fmt.Sprintf("track '%s - %s'", track.Artist, track.Track)
+	}
+	return fmt.Sprintf("message %+v", message)
 }
 
 func (p *Poller) isNewTrack(currentTrack TrackDetails) bool {

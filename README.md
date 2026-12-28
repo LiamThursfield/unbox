@@ -99,3 +99,68 @@ When a new track is detected or track information is updated, the poller will se
   "date": "Release Date String (optional)"
 }
 ```
+## **Developer API: Outbound Webhooks**
+
+As well as serving WebSocket clients, Unbox can POST each new track straight to one or more HTTP endpoints. This removes the need to run a second long-lived process just to sit on the WebSocket and forward events.
+
+Webhooks fire on exactly the same trigger as WebSocket broadcasts — a newly detected track — and they fire **whether or not any overlay is connected**, so Unbox can run fully headless.
+
+### Configuration
+
+Create `~/.unbox/config.json` (override the location with the `UNBOX_CONFIG` environment variable):
+
+```json
+{
+  "seratoUserId": "",
+  "webhooks": [
+    {
+      "name": "my-bot",
+      "url": "https://example.com/nowplaying",
+      "headers": { "Authorization": "Bearer YOUR_TOKEN" }
+    },
+    {
+      "name": "discord",
+      "url": "https://discord.com/api/webhooks/...",
+      "bodyTemplate": "{\"content\":\"🎧 {{esc .Artist}} — {{esc .Track}}\"}"
+    }
+  ]
+}
+```
+
+Press `r` in the TUI to reload the config without restarting — live endpoints are swapped in place, so connected overlays stay connected. The file is written with `0600` permissions because webhook headers commonly carry API tokens.
+
+### Webhook fields
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `name` | the URL | Label shown in the TUI and logs |
+| `url` | *required* | Must be `http` or `https` |
+| `method` | `POST` | `POST`, `PUT`, `PATCH` or `GET` |
+| `headers` | none | Values are never written to the log |
+| `contentType` | `application/json` | Only used with `bodyTemplate` |
+| `bodyTemplate` | none | Go `text/template`; omit for the default JSON payload |
+| `includeArtwork` | `false` | See below |
+| `timeoutSeconds` | `10` | Per attempt |
+| `maxAttempts` | `3` | Exponential backoff: 1s, 2s, 4s … |
+| `disabled` | `false` | Keep an entry in the file without running it |
+
+With no `bodyTemplate`, the body is the same JSON object the WebSocket API sends.
+
+### Body templates
+
+Templates receive the track, so `{{.Artist}}`, `{{.Track}}`, `{{.Label}}`, `{{.BPM}}`, `{{.Key}}`, `{{.Genre}}`, `{{.Album}}` and `{{.Remix}}` are all available. Three helpers are provided:
+
+- `{{esc .Artist}}` — escaped for use **inside** a JSON string (what you usually want)
+- `{{json .Artist}}` — a complete JSON value, quotes included
+- `{{upper .Artist}}` / `{{lower .Artist}}`
+
+Always use `esc` or `json` rather than interpolating raw — track titles routinely contain quotes and backslashes that would otherwise produce invalid JSON.
+
+### Delivery behaviour
+
+- **Never blocks the poller.** Delivery happens on a worker goroutine per endpoint.
+- **Latest track wins.** Each endpoint holds a single pending slot. If a new track arrives while a delivery is still in flight, the older undelivered track is dropped rather than queued — "now playing" is a last-write-wins value, and delivering a stale track after a fresh one is worse than skipping it. A retry is likewise abandoned as soon as a newer track appears.
+- **Artwork is stripped by default.** `artwork` is a base64 data URL of the full cover image, frequently several hundred kilobytes. That is fine over a localhost WebSocket and wasteful to POST to a remote endpoint on every track. Set `includeArtwork: true` if you genuinely need it.
+- **TLS is verified.** Webhooks use their own HTTP client, separate from the one Unbox uses for scraping.
+
+Per-endpoint delivery status is shown in the TUI while monitoring is running, and full detail is in the log viewer (`l`).
